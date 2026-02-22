@@ -1,0 +1,4 @@
+# NSE/BSE market holidays (one YYYY-MM-DD per line). These dates are excluded from gap checks.
+# Add more lines as needed. Lines starting with # are ignored.
+2026-01-15
+2026-01-26

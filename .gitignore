@@ -1,0 +1,33 @@
+# Environment and secrets
+.env
+.env.local
+*.env
+
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# IDE
+.idea/
+.vscode/
+.cursor/
+
+# Data (optional: remove if you want to track DBs)
+# data/*.db
+# data/*.sqlite
+
+# Logs
+*.log
+data/logs/
+
+# OS
+.DS_Store
+Thumbs.db
