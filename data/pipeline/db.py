@@ -368,44 +368,64 @@ def upsert_candles(
     source: str,
     *,
     conn: sqlite3.Connection | None = None,
-) -> None:
+    skip_existing: bool = False,
+) -> tuple[int, int] | None:
     """
     Insert or replace bars. bars = list of {datetime, open, high, low, close, volume}.
     source = 'angel' | 'breeze' | 'fyers'.
-    createdtime is set when the row is first inserted and left unchanged on replace.
+
+    When skip_existing=False (default): ON CONFLICT DO UPDATE (replace OHLC; createdtime stays first insert).
+    When skip_existing=True: ON CONFLICT DO NOTHING — do not overwrite existing rows. First write wins;
+    createdtime then shows when we first received that bar (use DB query to confirm when Fyers/data arrived).
+    Returns (inserted_count, skipped_count) when skip_existing=True, else None.
     """
     own = conn is None
     if conn is None:
         conn = get_connection()
+    inserted, skipped = 0, 0
     try:
         now_ist = _now_ist_iso()
         for b in bars:
-            conn.execute(
-                """INSERT INTO candles
-                   (symbol, interval, datetime, open, high, low, close, volume, source, createdtime)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(symbol, interval, datetime) DO UPDATE SET
-                     open = excluded.open,
-                     high = excluded.high,
-                     low = excluded.low,
-                     close = excluded.close,
-                     volume = excluded.volume,
-                     source = excluded.source""",
-                (
-                    symbol,
-                    interval,
-                    b["datetime"],
-                    float(b["open"]),
-                    float(b["high"]),
-                    float(b["low"]),
-                    float(b["close"]),
-                    float(b.get("volume", 0)),
-                    source,
-                    now_ist,
-                ),
+            row = (
+                symbol,
+                interval,
+                b["datetime"],
+                float(b["open"]),
+                float(b["high"]),
+                float(b["low"]),
+                float(b["close"]),
+                float(b.get("volume", 0)),
+                source,
+                now_ist,
             )
+            if skip_existing:
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO candles
+                       (symbol, interval, datetime, open, high, low, close, volume, source, createdtime)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    row,
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+                else:
+                    skipped += 1
+            else:
+                conn.execute(
+                    """INSERT INTO candles
+                       (symbol, interval, datetime, open, high, low, close, volume, source, createdtime)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(symbol, interval, datetime) DO UPDATE SET
+                         open = excluded.open,
+                         high = excluded.high,
+                         low = excluded.low,
+                         close = excluded.close,
+                         volume = excluded.volume,
+                         source = excluded.source""",
+                    row,
+                )
         if own:
             conn.commit()
+        return (inserted, skipped) if skip_existing else None
     finally:
         if own:
             conn.close()

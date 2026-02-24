@@ -6,6 +6,7 @@ Supports 5m (5minute) and 15m (fetched as 5minute then resampled to 15m).
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -20,6 +21,10 @@ try:
     from breeze_connect import BreezeConnect
 except ImportError:
     pass
+
+# Breeze: 100 calls/min, 5000/day. Throttle so 200 symbols (200 calls) stay under 100/min (~2 min total).
+BREEZE_MIN_INTERVAL = 0.65  # seconds between API calls (60/100 = 0.6; use 0.65 to stay under 100/min)
+_breeze_last_call_time: float = 0.0
 
 # Breeze: 1minute, 5minute, 30minute, 1day (no 15m) -> we use 5minute and resample for 15m
 BREEZE_INTERVAL_MAP = {
@@ -44,6 +49,16 @@ def get_last_breeze_reason() -> str | None:
 def _set_breeze_diagnostic(msg: str | None) -> None:
     global _breeze_last_reason
     _breeze_last_reason = msg
+
+
+def _breeze_rate_limit() -> None:
+    """Enforce min interval between Breeze API calls (100/min limit)."""
+    global _breeze_last_call_time
+    now = time.time()
+    elapsed = now - _breeze_last_call_time
+    if elapsed < BREEZE_MIN_INTERVAL and _breeze_last_call_time > 0:
+        time.sleep(BREEZE_MIN_INTERVAL - elapsed)
+    _breeze_last_call_time = time.time()
 
 
 def _ensure_dotenv() -> None:
@@ -96,6 +111,7 @@ def _breeze_historical_request(
     stock_code: str,
 ) -> dict | None:
     """Call get_historical_data_v2; return response dict or None on failure (sets diagnostic)."""
+    _breeze_rate_limit()
     try:
         response = client.get_historical_data_v2(
             interval=breeze_interval,
@@ -124,6 +140,7 @@ def _resolve_breeze_isec_code(client: Any, nse_symbol: str) -> str | None:
     key = nse_symbol.upper()
     if key in _breeze_isec_cache:
         return _breeze_isec_cache[key]
+    _breeze_rate_limit()
     try:
         result = client.get_names(exchange_code="NSE", stock_code=nse_symbol)
     except Exception:
