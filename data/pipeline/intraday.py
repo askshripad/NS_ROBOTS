@@ -10,12 +10,19 @@ Run from project root:
   python -m data.pipeline.intraday --date 2026-02-16
   python -m data.pipeline.intraday --date 2026-02-16 --parallel
   python -m data.pipeline.intraday --every 15 --parallel
-With --every 15: runs align to 15m boundaries + 1s (e.g. 10:15:01, 10:30:01); first run fetches from 09:15, then each run refreshes at the next boundary.
+
+With --skip-existing (or env SKIP_EXISTING_CANDLES=1): do not overwrite existing bars; first write wins.
+To use only Fyers (no Angel) so Angel is free for another project: set PIPELINE_BROKERS=fyers in .env, or run with --brokers fyers.
+Then createdtime in DB = when each bar was first received. To confirm when data arrived:
+  python -m data.pipeline.check_when_candles_arrived TECHM 2026-02-23 --interval 15m
+
+With --every 15: runs align to 15m boundaries + 1s (e.g. 10:15:01, 10:30:01).
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import queue
 import sys
 import threading
@@ -140,8 +147,9 @@ def _intraday_writer(
     range_start: str,
     range_end: str,
     done_count_target: int,
+    skip_existing: bool = False,
 ) -> tuple[int, int, set[str]]:
-    """Consume queue: upsert and commit per symbol. Uses its own DB connection (SQLite is per-thread). Returns (ok_count, fail_count, written_symbols)."""
+    """Consume queue: upsert and commit per symbol. When skip_existing=True, do not overwrite existing rows (first write wins; createdtime shows when data arrived). Returns (ok_count, fail_count, written_symbols)."""
     conn = db.get_connection()
     try:
         ok_count = 0
@@ -155,9 +163,19 @@ def _intraday_writer(
                 continue
             symbol, bars, source = item
             try:
-                db.upsert_candles(symbol, interval, bars, source, conn=conn)
+                result = db.upsert_candles(
+                    symbol, interval, bars, source, conn=conn, skip_existing=skip_existing
+                )
                 conn.commit()
-                logger.log_ok(symbol, source, bar_count=len(bars), range_start=range_start, range_end=range_end)
+                if skip_existing and result is not None:
+                    ins, sk = result
+                    logger.log_ok(
+                        symbol, source,
+                        bar_count=f"{ins} new, {sk} already",
+                        range_start=range_start, range_end=range_end,
+                    )
+                else:
+                    logger.log_ok(symbol, source, bar_count=len(bars), range_start=range_start, range_end=range_end)
                 ok_count += 1
                 written_symbols.add(symbol)
             except Exception as e:
@@ -176,11 +194,14 @@ def run(
     brokers: list[str] | None = None,
     parallel: bool = False,
     full_refresh: bool = False,
+    skip_existing: bool = False,
 ) -> tuple[Path, int, list]:
     """
     Run intraday pipeline for 09:15–15:30 IST on the given date.
     If parallel=True and both angel and fyers are in brokers, uses parallel fetch (symbol split, queue writer).
-    If full_refresh=True (parallel only): skip gap check and fetch full day for all symbols every time (faster when brokers have bandwidth).
+    If full_refresh=True (parallel only): skip gap check and fetch full day for all symbols every time.
+    If skip_existing=True: do not overwrite existing bars (first write wins). createdtime in DB then shows
+    when each bar was first received — use this to confirm when Fyers/data arrived (e.g. late beep if createdtime is 13:00 for 09:30 bar).
     Returns (log_path, failure_count, failures list).
     """
     if symbols is None:
@@ -230,6 +251,7 @@ def run(
                 total_syms=total_syms,
                 logger=logger,
                 full_refresh=full_refresh,
+                skip_existing=skip_existing,
             )
         else:
             _run_sequential(
@@ -241,6 +263,7 @@ def run(
                 brokers=brokers,
                 total_syms=total_syms,
                 logger=logger,
+                skip_existing=skip_existing,
             )
     finally:
         conn.close()
@@ -258,6 +281,7 @@ def _run_sequential(
     brokers: list[str],
     total_syms: int,
     logger: Any,
+    skip_existing: bool = False,
 ) -> None:
     """Original one-symbol-at-a-time flow (try brokers in order, commit per symbol)."""
     global _last_fail_reason
@@ -273,10 +297,21 @@ def _run_sequential(
 
         bars, source, fail_reasons = _fetch_from_brokers(symbol, interval, range_start, range_end, brokers)
         if bars and source:
-            db.upsert_candles(symbol, interval, bars, source, conn=conn)
+            result = db.upsert_candles(
+                symbol, interval, bars, source, conn=conn, skip_existing=skip_existing
+            )
             conn.commit()
-            logger.log_ok(symbol, source, bar_count=len(bars), range_start=range_start, range_end=range_end)
-            print(f"  [{idx}/{total_syms}] {symbol}: ok  source={source}  bars={len(bars)}", flush=True)
+            if skip_existing and result is not None:
+                ins, sk = result
+                logger.log_ok(
+                    symbol, source,
+                    bar_count=f"{ins} new, {sk} already",
+                    range_start=range_start, range_end=range_end,
+                )
+                print(f"  [{idx}/{total_syms}] {symbol}: ok  source={source}  {ins} new, {sk} already (createdtime=when first received)", flush=True)
+            else:
+                logger.log_ok(symbol, source, bar_count=len(bars), range_start=range_start, range_end=range_end)
+                print(f"  [{idx}/{total_syms}] {symbol}: ok  source={source}  bars={len(bars)}", flush=True)
         else:
             combined = " | ".join(fail_reasons) if fail_reasons else (_last_fail_reason or "all brokers failed or empty")
             if db.has_any_bars_in_range(symbol, interval, range_start, range_end, conn=conn):
@@ -296,6 +331,7 @@ def _run_parallel(
     total_syms: int,
     logger: Any,
     full_refresh: bool = False,
+    skip_existing: bool = False,
 ) -> None:
     """Parallel flow: split symbols (1/3 Angel, 2/3 Fyers), two workers, queue writer, then fallback for failed."""
     angel_symbols, fyers_symbols = _split_symbols(symbols)
@@ -331,7 +367,8 @@ def _run_parallel(
 
     def run_writer() -> None:
         res = _intraday_writer(
-            result_queue, logger, interval, range_start, range_end, writer_done_target
+            result_queue, logger, interval, range_start, range_end, writer_done_target,
+            skip_existing=skip_existing,
         )
         writer_result.append(res)
 
@@ -367,7 +404,8 @@ def _run_parallel(
 
         def run_fallback_writer() -> None:
             o, f, w = _intraday_writer(
-                result_queue2, logger, interval, range_start, range_end, 1
+                result_queue2, logger, interval, range_start, range_end, 1,
+                skip_existing=skip_existing,
             )
             fallback_ok.append(o)
             fallback_fail.append(f)
@@ -462,7 +500,16 @@ def main() -> None:
         action="store_true",
         help="[Parallel only] Skip gap check; fetch full day for all symbols every run (faster when brokers have bandwidth).",
     )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Do not overwrite existing bars (first write wins). createdtime in DB = when bar was first received; use to confirm when Fyers/data arrived.",
+    )
     args = parser.parse_args()
+
+    skip_existing = args.skip_existing or (
+        os.getenv("SKIP_EXISTING_CANDLES", "").strip().lower() in ("1", "true", "yes")
+    )
 
     date = args.date or _today_ist()
     symbols = None
@@ -479,7 +526,7 @@ def main() -> None:
             if args.every and run_count > 1:
                 date = _today_ist()
                 print(f"\n--- Run #{run_count} (date={date}) ---", flush=True)
-            result = run(date=date, interval=args.interval, symbols=symbols, brokers=brokers, parallel=args.parallel, full_refresh=args.full_refresh)
+            result = run(date=date, interval=args.interval, symbols=symbols, brokers=brokers, parallel=args.parallel, full_refresh=args.full_refresh, skip_existing=skip_existing)
             log_path, failure_count, failures = result
 
             total = len(symbols) if symbols else len(config.load_symbols())

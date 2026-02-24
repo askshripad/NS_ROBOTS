@@ -50,7 +50,7 @@ class RunLogger:
         self,
         symbol: str,
         source: str,
-        bar_count: int | None = None,
+        bar_count: int | str | None = None,
         range_start: str | None = None,
         range_end: str | None = None,
     ) -> None:
