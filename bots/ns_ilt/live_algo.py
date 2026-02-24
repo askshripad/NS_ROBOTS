@@ -3,15 +3,18 @@ Live algo: day-extreme strategy using today's data.
 Reuses Backtest/ns_ilt (step1, step2, step7). Places bracket order or dry run.
 Run from project root: python -m bots.ns_ilt.live_algo [--wait-for-db]
 
-  Runs in a loop every 5 minutes until 15:30 IST. Once an order is placed for a (ticker, date, direction),
+  Runs in a loop every POLL_INTERVAL_SECONDS until 15:30 IST. Once an order is placed for a (ticker, date, direction),
   that symbol is not placed again for the rest of the day (state in bots/ns_ilt/state/placed_YYYY-MM-DD.json).
 
-  --wait-for-db   When USE_DB=1, wait until SQLite has today's 5m data for all symbols
-                  (up to last closed bar) then run. Poll every 30s until DB is ready (first iteration only).
+  --wait-for-db   When USE_DB=1, wait until SQLite has today's data for all symbols (up to last closed bar) then run.
+
+  Beep timing: Confirmation is when the confirmation candle (e.g. 09:45) is in the data. For beep ~09:50–10:05:
+  - Pipeline must write that bar to the DB soon after it closes (e.g. intraday pipeline at 10:00:01 for 15m).
+  - POLL_INTERVAL_SECONDS=60 so we check every 1 min and see the new bar on the next poll after the pipeline writes.
+  - Interval is read from Backtest/ns_ilt/ns_ilt_backtest.py INTERVAL_5M (may be "15m"); range_end is interval-aware.
 
 Config (in-file defaults; env overrides when set):
-  DRY_RUN_DEFAULT, BROKER_DEFAULT in this file — so each algo can default to live or dry run.
-  Env: DRY_RUN=1|0 to override; USE_DB=1 to load from SQLite; BROKER=fyers|angel to override.
+  DRY_RUN_DEFAULT, BROKER_DEFAULT; env DRY_RUN, USE_DB=1, BROKER.
 """
 
 from __future__ import annotations
@@ -49,10 +52,13 @@ IST = ZoneInfo("Asia/Kolkata")
 # Use so different algos can default to live vs dry run (e.g. this one: dry run for testing)
 DRY_RUN_DEFAULT = True   # True = log only; set False for live orders
 BROKER_DEFAULT = "fyers"  # fyers | angel
-# Poll interval (seconds). 60 = check every 1 min so you get confirmation ~3 min into bar (e.g. 09:30 bar at 09:33)
-POLL_INTERVAL_SECONDS = 180  # check every 3 min
-# Use current (incomplete) 5m bar once we're this many minutes into it — so 09:30 bar triggers at 09:33.
-# With USE_DB=1 the pipeline must write/update 5m bars at least every 3 min for this to work.
+# Poll interval (seconds). Shorter = faster detection after pipeline writes.
+# Override with env POLL_INTERVAL_SECONDS (e.g. 30). If beep is late, use 30 so we check every 30s.
+_default_poll = 30
+POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", str(_default_poll)).strip() or _default_poll)
+if POLL_INTERVAL_SECONDS < 15:
+    POLL_INTERVAL_SECONDS = 15
+# Use current (incomplete) bar once we're this many minutes into it — so 09:30 bar triggers at 09:33.
 USE_CURRENT_BAR_AFTER_MINUTES = 3
 
 
@@ -94,27 +100,66 @@ def _effective_last_5m_bar_ist(today: str) -> str | None:
     if t >= dt_time(15, 30):
         return closed
     since_0915 = (t.hour * 60 + t.minute) - (9 * 60 + 15)
-    # Current bar index (0 = 09:15, 1 = 09:20, ...)
     current_bar_idx = since_0915 // 5
     minutes_into_current = since_0915 % 5
     if minutes_into_current >= USE_CURRENT_BAR_AFTER_MINUTES and current_bar_idx >= 0:
-        # Include current bar: its end time
         total_min = 9 * 60 + 15 + (current_bar_idx + 1) * 5
         h, m = total_min // 60, total_min % 60
         return f"{today}T{h:02d}:{m:02d}:00+05:30"
     return closed
 
 
+def _last_closed_15m_bar_ist(today: str) -> str | None:
+    """Return range_end (ISO) for the last closed 15m bar. E.g. at 10:00 -> 09:45 bar closed, return 10:00 (end of bar)."""
+    now = datetime.now(IST)
+    t = now.time()
+    if t < dt_time(9, 15):
+        return None
+    if t >= dt_time(15, 30):
+        return f"{today}T15:15:00+05:30"
+    since_0915 = (t.hour * 60 + t.minute) - (9 * 60 + 15)
+    bar_idx = max(0, (since_0915 // 15) - 1)
+    if bar_idx < 0:
+        return f"{today}T09:15:00+05:30"
+    total_min = 9 * 60 + 15 + (bar_idx + 1) * 15
+    h, m = total_min // 60, total_min % 60
+    return f"{today}T{h:02d}:{m:02d}:00+05:30"
+
+
+def _effective_last_bar_ist(today: str, interval: str) -> str | None:
+    """
+    Effective range_end for loading data: last closed bar, or current bar if we're USE_CURRENT_BAR_AFTER_MINUTES into it.
+    interval: "5m" or "15m" (must match what step1_load_from_db uses).
+    """
+    if interval == "15m":
+        closed = _last_closed_15m_bar_ist(today)
+        if closed is None:
+            return None
+        now = datetime.now(IST)
+        t = now.time()
+        if t >= dt_time(15, 30):
+            return closed
+        since_0915 = (t.hour * 60 + t.minute) - (9 * 60 + 15)
+        current_bar_idx = since_0915 // 15
+        minutes_into_current = since_0915 % 15
+        if minutes_into_current >= USE_CURRENT_BAR_AFTER_MINUTES and current_bar_idx >= 0:
+            total_min = 9 * 60 + 15 + (current_bar_idx + 1) * 15
+            h, m = total_min // 60, total_min % 60
+            return f"{today}T{h:02d}:{m:02d}:00+05:30"
+        return closed
+    return _effective_last_5m_bar_ist(today)
+
+
 def _wait_for_db_ready(tickers: list[str], today: str, interval: str, poll_seconds: int = 30) -> None:
     """
-    Block until SQLite has today's data up to the last closed bar for all tickers (5m).
-    Run once when pipeline has updated DB; avoids running on stale data.
+    Block until SQLite has today's data up to the last closed bar for all tickers.
+    interval: "5m" or "15m" — must match pipeline and step1_load_from_db.
     """
     from data.pipeline import db
     range_start = f"{today}T09:15:00+05:30"
     waited = 0
     while True:
-        range_end = _effective_last_5m_bar_ist(today)
+        range_end = _effective_last_bar_ist(today, interval)
         if range_end is None:
             print("Before 09:15 IST; running with existing data.")
             return
@@ -283,7 +328,10 @@ def main() -> None:
         ANGEL_AVAILABLE,
         fyersModel,
     )
-    from ns_ilt_backtest_day_extreme import step7_run_backtest_day_extreme
+    from ns_ilt_backtest_day_extreme import (
+        check_last_bar_patterns_and_confirmation,
+        step7_run_backtest_day_extreme,
+    )
     from bots.order import place_bracket_order, set_broker_clients
 
     today = _today_ist()
@@ -320,6 +368,11 @@ def main() -> None:
 
     first_iter = True
     shown_startup_signals = False
+    # Pattern queue per symbol: at each poll check (1) if current candle is a pattern → add to queue,
+    # (2) if current candle confirms any pending → beep immediately. No full step7 run after first poll.
+    prev_bar_count: dict[str, int] = {}
+    prev_trades: list[dict] = []
+    pending_by_ticker: dict[str, dict] = {}  # ticker -> {"buys": [...], "sells": [...]}
     while True:
         now_ist = datetime.now(IST).time()
         if now_ist >= loop_end_time:
@@ -329,18 +382,46 @@ def main() -> None:
             _wait_for_db_ready(tickers, today, INTERVAL_5M)
         first_iter = False
 
-        effective_range_end = _effective_last_5m_bar_ist(today)
+        check_at = datetime.now(IST).strftime("%H:%M")
+        # Use interval-aware range so 15m confirmation bar (e.g. 09:45) is requested as soon as it's closed (10:00)
+        effective_range_end = _effective_last_bar_ist(today, INTERVAL_5M)
         if use_db:
             results = step1_load_from_db(tickers, today, today, INTERVAL_5M, range_end_override=effective_range_end)
         else:
             results = step1_fetch_historical_and_current_price(broker, api_client, tickers, today, today, INTERVAL_5M)
 
         results = step2_standardize_only(results)
-        # Log data range we're using (helps debug why signal appeared late — e.g. DB only had bar at 13:00)
+        # Log when we checked and what data we got
         _r0 = next((r for r in results.values() if r and r.get("from") and r.get("to")), None)
         if _r0:
-            print(f"Data range: {_r0.get('from')} to {_r0.get('to')} (requested up to {effective_range_end[:16] if effective_range_end else 'N/A'})")
-        trades = step7_run_backtest_day_extreme(results)
+            req = (effective_range_end or "")[:19].replace("T", " ")
+            print(f"Check at {check_at} | Data: {_r0.get('from')} to {_r0.get('to')}  (requested up to {req})")
+        bar_count = {s: (len(df) if (df := r.get("df")) is not None else 0) for s, r in results.items()}
+        symbols_with_new_data = [s for s in results if bar_count.get(s, 0) > prev_bar_count.get(s, 0)]
+
+        if not prev_trades:
+            # First poll: full step7 to get all trades and init pending queue per symbol
+            trades, pending_by_ticker = step7_run_backtest_day_extreme(results)
+        elif symbols_with_new_data:
+            # Later polls: only check last bar for new patterns and confirmation (beep immediately when confirmed)
+            new_signals: list[dict] = []
+            for s in symbols_with_new_data:
+                df = results.get(s, {}).get("df")
+                if df is None or df.empty:
+                    continue
+                pb = pending_by_ticker.get(s, {}).get("buys", [])
+                ps = pending_by_ticker.get(s, {}).get("sells", [])
+                signals, new_pb, new_ps = check_last_bar_patterns_and_confirmation(s, df, pb, ps)
+                new_signals.extend(signals)
+                pending_by_ticker[s] = {"buys": new_pb, "sells": new_ps}
+            # Merge: keep prev_trades but add new signals (same ticker may have multiple signals over the day)
+            trades = list(prev_trades)
+            for t in new_signals:
+                trades.append(t)
+        else:
+            trades = prev_trades
+        prev_bar_count = bar_count
+        prev_trades = trades
 
         # Only confirmation signals (emitted when confirmation candle closes above/below); ignore closed-trade records
         signal_trades = [t for t in trades if t.get("IsSignal") is True]
@@ -378,11 +459,14 @@ def main() -> None:
 
         now_hhmm = datetime.now(IST).strftime("%H:%M")
         if not new_signals:
-            _interval_min = POLL_INTERVAL_SECONDS // 60
-            if not signal_trades:
-                print(f"Checked at {now_hhmm} — no confirmation yet. Next check in {_interval_min} min.")
+            if POLL_INTERVAL_SECONDS >= 60:
+                _next = f"{POLL_INTERVAL_SECONDS // 60} min"
             else:
-                print(f"Checked at {now_hhmm} — no new confirmation (already alerted). Next check in {_interval_min} min.")
+                _next = f"{POLL_INTERVAL_SECONDS}s"
+            if not signal_trades:
+                print(f"Checked at {now_hhmm} — no confirmation yet. Next check in {_next}.")
+            else:
+                print(f"Checked at {now_hhmm} — no new confirmation (already alerted). Next check in {_next}.")
             _time_module.sleep(POLL_INTERVAL_SECONDS)
             continue
 
